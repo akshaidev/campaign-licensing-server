@@ -5,6 +5,12 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
+if (!license_key || !hwid || hwid === 'WEB-DEBUG-HWID' || hwid === 'UNKNOWN-HWID' || hwid.trim() === '') {
+  return res.status(400).json({ 
+    valid: false, 
+    message: 'Could not detect unique hardware ID. Please restart the desktop app.' 
+  });
+}
 export default async function handler(req, res) {
   // Set CORS headers so Electron can query this endpoint safely
   res.setHeader('Access-Control-Allow-Credentials', true);
