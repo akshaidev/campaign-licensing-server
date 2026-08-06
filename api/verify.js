@@ -6,30 +6,38 @@ const supabase = createClient(
 );
 
 export default async function handler(req, res) {
-  // 1. Set CORS Headers (Allows Electron / Localhost to communicate)
+  // Set CORS headers so Electron can query this endpoint safely
   res.setHeader('Access-Control-Allow-Credentials', true);
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version'
+  );
 
-  // Handle browser preflight check
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
   if (req.method !== 'POST') {
-    return res.status(405).json({ message: 'Method Not Allowed' });
+    return res.status(405).json({ valid: false, message: 'Method not allowed' });
   }
 
-  const { license_key, hwid } = req.body;
+  const { license_key, hwid } = req.body || {};
 
-  // 2. Reject missing or fallback generic HWIDs
-  if (!license_key || !hwid || hwid === 'WEB-DEBUG-HWID' || hwid === 'UNKNOWN-HWID') {
-    return res.status(400).json({ valid: false, message: 'Invalid or missing Hardware ID.' });
+  // Dummy / Fallback HWID Guard
+  if (
+    !license_key || 
+    !hwid || 
+    hwid === 'WEB-DEBUG-HWID' || 
+    hwid === 'UNKNOWN-HWID' || 
+    hwid.trim() === ''
+  ) {
+    return res.status(400).json({ valid: false, message: 'Missing key or Hardware ID' });
   }
 
   try {
-    // 3. Query license from Supabase
+    // 1. Fetch license record
     const { data: license, error } = await supabase
       .from('licenses')
       .select('*')
@@ -37,44 +45,53 @@ export default async function handler(req, res) {
       .single();
 
     if (error || !license) {
-      return res.status(404).json({ valid: false, message: 'License key not found.' });
+      return res.status(404).json({ valid: false, message: 'Invalid license key' });
     }
 
-    // 4. Check Expiration Date
-    if (new Date(license.expires_at) < new Date()) {
-      return res.status(403).json({ valid: false, message: 'License key has expired.' });
+    // 2. Check status
+    if (license.status === 'revoked') {
+      return res.status(403).json({ valid: false, message: 'License has been revoked' });
     }
 
-    // 5. Check HWID Binding
+    // 3. Check expiration
+    const now = new Date();
+    const expiry = new Date(license.expires_at);
+    if (now > expiry) {
+      return res.status(403).json({ valid: false, message: 'License has expired' });
+    }
+
+    // 4. HWID Lock Logic
     if (!license.hwid) {
-      // Unbound key -> Lock key to this device's HWID
+      // First-time launch: Bind machine HWID to license key
       await supabase
         .from('licenses')
         .update({ hwid: hwid })
-        .eq('license_key', license_key);
+        .eq('id', license.id);
 
       return res.status(200).json({
         valid: true,
+        message: 'License bound to machine & verified',
         client_name: license.client_name,
         expires_at: license.expires_at,
       });
     }
 
-    // Key is bound to a different machine
     if (license.hwid !== hwid) {
       return res.status(403).json({
         valid: false,
-        message: 'License key is registered to another computer.',
+        message: 'License key is registered to another computer',
       });
     }
 
-    // Valid HWID match
+    // 5. Success
     return res.status(200).json({
       valid: true,
+      message: 'License active',
       client_name: license.client_name,
       expires_at: license.expires_at,
     });
+
   } catch (err) {
-    return res.status(500).json({ valid: false, message: 'Internal server error.' });
+    return res.status(500).json({ valid: false, message: 'Server error verifying license' });
   }
 }
