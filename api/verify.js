@@ -5,38 +5,31 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
-if (!license_key || !hwid || hwid === 'WEB-DEBUG-HWID' || hwid === 'UNKNOWN-HWID' || hwid.trim() === '') {
-  return res.status(400).json({ 
-    valid: false, 
-    message: 'Could not detect unique hardware ID. Please restart the desktop app.' 
-  });
-}
 export default async function handler(req, res) {
-  // Set CORS headers so Electron can query this endpoint safely
+  // 1. Set CORS Headers (Allows Electron / Localhost to communicate)
   res.setHeader('Access-Control-Allow-Credentials', true);
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version'
-  );
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 
+  // Handle browser preflight check
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
   if (req.method !== 'POST') {
-    return res.status(405).json({ valid: false, message: 'Method not allowed' });
+    return res.status(405).json({ message: 'Method Not Allowed' });
   }
 
-  const { license_key, hwid } = req.body || {};
+  const { license_key, hwid } = req.body;
 
-  if (!license_key || !hwid) {
-    return res.status(400).json({ valid: false, message: 'Missing key or Hardware ID' });
+  // 2. Reject missing or fallback generic HWIDs
+  if (!license_key || !hwid || hwid === 'WEB-DEBUG-HWID' || hwid === 'UNKNOWN-HWID') {
+    return res.status(400).json({ valid: false, message: 'Invalid or missing Hardware ID.' });
   }
 
   try {
-    // 1. Fetch license record
+    // 3. Query license from Supabase
     const { data: license, error } = await supabase
       .from('licenses')
       .select('*')
@@ -44,53 +37,44 @@ export default async function handler(req, res) {
       .single();
 
     if (error || !license) {
-      return res.status(404).json({ valid: false, message: 'Invalid license key' });
+      return res.status(404).json({ valid: false, message: 'License key not found.' });
     }
 
-    // 2. Check status
-    if (license.status === 'revoked') {
-      return res.status(403).json({ valid: false, message: 'License has been revoked' });
+    // 4. Check Expiration Date
+    if (new Date(license.expires_at) < new Date()) {
+      return res.status(403).json({ valid: false, message: 'License key has expired.' });
     }
 
-    // 3. Check expiration
-    const now = new Date();
-    const expiry = new Date(license.expires_at);
-    if (now > expiry) {
-      return res.status(403).json({ valid: false, message: 'License has expired' });
-    }
-
-    // 4. HWID Lock Logic
+    // 5. Check HWID Binding
     if (!license.hwid) {
-      // First-time launch: Bind machine HWID to license key
+      // Unbound key -> Lock key to this device's HWID
       await supabase
         .from('licenses')
         .update({ hwid: hwid })
-        .eq('id', license.id);
+        .eq('license_key', license_key);
 
       return res.status(200).json({
         valid: true,
-        message: 'License bound to machine & verified',
         client_name: license.client_name,
         expires_at: license.expires_at,
       });
     }
 
+    // Key is bound to a different machine
     if (license.hwid !== hwid) {
       return res.status(403).json({
         valid: false,
-        message: 'License key is registered to another computer',
+        message: 'License key is registered to another computer.',
       });
     }
 
-    // 5. Success
+    // Valid HWID match
     return res.status(200).json({
       valid: true,
-      message: 'License active',
       client_name: license.client_name,
       expires_at: license.expires_at,
     });
-
   } catch (err) {
-    return res.status(500).json({ valid: false, message: 'Server error verifying license' });
+    return res.status(500).json({ valid: false, message: 'Internal server error.' });
   }
 }
